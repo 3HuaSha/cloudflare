@@ -4,6 +4,13 @@ import { HubError, openSession, pull } from "./hub.js";
 const maxBatchesPerRun = 4;
 const maxEncodedPayloadLength = 32_768;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
+const requiredVariables = [
+  "MQTT_HTTP_ORIGIN",
+  "MQTT_CLIENT_ID",
+  "MQTT_TOPIC",
+  "MQTT_USERNAME",
+  "MQTT_PASSWORD",
+];
 const safeErrorMessages = new Set([
   "worker_configuration_missing",
   "mqtt_http_origin_must_be_https_origin",
@@ -16,6 +23,13 @@ const safeErrorMessages = new Set([
   "myqtthub_subscription_rejected",
   "myqtthub_unordered_message_ids",
 ]);
+
+class MissingConfigurationError extends Error {
+  constructor(missing) {
+    super("worker_configuration_missing");
+    this.missing = missing;
+  }
+}
 
 export function failureCode(error) {
   if (error instanceof HubError || safeErrorMessages.has(error?.message)) return error.message;
@@ -42,10 +56,10 @@ export function failureCode(error) {
 
 function configFrom(env) {
   const { MQTT_HTTP_ORIGIN, MQTT_CLIENT_ID, MQTT_TOPIC, MQTT_USERNAME, MQTT_PASSWORD } = env;
-  if (![MQTT_HTTP_ORIGIN, MQTT_CLIENT_ID, MQTT_TOPIC, MQTT_USERNAME, MQTT_PASSWORD]
-    .every(value => typeof value === "string" && value.trim().length > 0)) {
-    throw new Error("worker_configuration_missing");
-  }
+  const missing = requiredVariables.filter(name =>
+    typeof env[name] !== "string" || env[name].trim().length === 0
+  );
+  if (missing.length > 0) throw new MissingConfigurationError(missing);
   const origin = new URL(MQTT_HTTP_ORIGIN);
   if (origin.protocol !== "https:" || origin.username || origin.password ||
       origin.pathname !== "/" || origin.search || origin.hash) {
@@ -68,7 +82,7 @@ function textField(value) {
 }
 
 function decodeMessage(message, topic) {
-  if (message.topic !== topic || typeof message.payload !== "string" ||
+  if (message?.topic !== topic || typeof message.payload !== "string" ||
       message.payload.length > maxEncodedPayloadLength) return null;
   try {
     const bytes = Uint8Array.from(atob(message.payload), character => character.charCodeAt(0));
@@ -98,18 +112,20 @@ async function commitMessages(db, hub, result, acknowledgedId) {
   const tests = [];
   let rejected = 0;
   let previousId = 0;
-  let nextAck = acknowledgedId;
+  let nextAck = result.mode === "ack" ? acknowledgedId : 0;
   for (const message of result.messages) {
-    if (!Number.isSafeInteger(message?.id) || message.id <= previousId) {
-      throw new Error("myqtthub_unordered_message_ids");
+    if (result.mode === "ack") {
+      if (!Number.isSafeInteger(message?.id) || message.id <= previousId) {
+        throw new Error("myqtthub_unordered_message_ids");
+      }
+      previousId = message.id;
+      if (message.id <= acknowledgedId) continue;
+      nextAck = message.id;
     }
-    previousId = message.id;
-    if (message.id <= acknowledgedId) continue;
     const reading = decodeMessage(message, hub.topic);
     if (!reading) rejected++;
     else if ("test_id" in reading) tests.push(reading);
     else latest.set(reading.client_id, reading);
-    nextAck = message.id;
   }
 
   if (latest.size > 0) {
@@ -180,6 +196,7 @@ async function processBatch(db, hub, key, progress) {
     await db.query("COMMIT");
     return {
       event: "hk_mqtt_batch_committed",
+      pull_mode: result.mode,
       more: result.pending > 0,
       pending: result.pending,
       dropped: result.dropped,
@@ -238,7 +255,9 @@ export default {
       await ingest(db, hub, progress);
     } catch (error) {
       const code = failureCode(error);
-      console.error({ event: "hk_mqtt_failed", stage: progress.stage, code });
+      const details = { event: "hk_mqtt_failed", stage: progress.stage, code };
+      if (error instanceof MissingConfigurationError) details.missing = error.missing;
+      console.error(details);
       throw new Error(progress.stage + ": " + code);
     } finally {
       if (db) {

@@ -120,11 +120,33 @@ export async function pull(hub, tokenId, ackId) {
   const request = { tokenId, limit: 150 };
   if (ackId > 0) request.ack = ackId;
   const result = await post(hub, "/pull", request, tokenId);
-  if (!Array.isArray(result?.messages) ||
-      ![result.pending, result.dropped, result.replacedDiscarded].every(
-        value => Number.isSafeInteger(value) && value >= 0
-      )) {
-    throw new Error("myqtthub_invalid_pull_response");
+  if (Array.isArray(result)) {
+    return {
+      mode: "classic",
+      messages: result,
+      pending: null,
+      dropped: null,
+      replacedDiscarded: null,
+    };
   }
-  return result;
+  if (Array.isArray(result?.messages)) {
+    const count = value => {
+      const number = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+      return Number.isSafeInteger(number) && number >= 0 ? number : null;
+    };
+    return {
+      mode: "ack",
+      messages: result.messages,
+      pending: count(result.pending),
+      dropped: count(result.dropped),
+      replacedDiscarded: count(result.replacedDiscarded),
+    };
+  }
+  console.warn({
+    event: "hk_mqtt_unexpected_pull_shape",
+    body_type: result === null ? "null" : typeof result,
+    has_messages_field: Boolean(result && typeof result === "object" && Object.hasOwn(result, "messages")),
+    messages_type: typeof result?.messages,
+  });
+  throw new Error("myqtthub_invalid_pull_response");
 }
