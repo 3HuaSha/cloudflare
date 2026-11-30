@@ -14,6 +14,7 @@ const requiredVariables = [
 const safeErrorMessages = new Set([
   "worker_configuration_missing",
   "mqtt_http_origin_must_be_https_origin",
+  "mqtt_pull_mode_invalid",
   "hyperdrive_binding_missing",
   "invalid_saved_ack_id",
   "myqtthub_invalid_json",
@@ -66,12 +67,15 @@ function configFrom(env) {
     throw new Error("mqtt_http_origin_must_be_https_origin");
   }
   if (!env.HYPERDRIVE?.connectionString) throw new Error("hyperdrive_binding_missing");
+  const pullMode = env.MQTT_PULL_MODE ?? "classic";
+  if (pullMode !== "classic" && pullMode !== "ack") throw new Error("mqtt_pull_mode_invalid");
   return {
     origin: origin.origin,
     subscriberId: MQTT_CLIENT_ID,
     topic: MQTT_TOPIC,
     userName: MQTT_USERNAME,
     password: MQTT_PASSWORD,
+    pullMode,
     fetch: (url, options) => globalThis.fetch(url, options),
   };
 }

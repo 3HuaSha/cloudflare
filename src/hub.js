@@ -79,7 +79,10 @@ async function post(hub, path, body, tokenId) {
       reason,
     };
     if (fields.length) details.fields = fields;
-    if (path === "/pull") details.ack_sent = Object.hasOwn(body, "ack");
+    if (path === "/pull") {
+      details.ack_sent = Object.hasOwn(body, "ack");
+      details.limit_sent = Object.hasOwn(body, "limit");
+    }
     console.warn(details);
     const tokenRejected = tokenId && reason === "session_invalid" &&
       (response.status === 400 || response.status === 401);
@@ -117,8 +120,12 @@ export async function openSession(hub) {
 }
 
 export async function pull(hub, tokenId, ackId) {
-  const request = { tokenId, limit: 150 };
-  if (ackId > 0) request.ack = ackId;
+  const classic = hub.pullMode === "classic";
+  const request = { tokenId };
+  if (!classic) {
+    request.limit = 150;
+    if (ackId > 0) request.ack = ackId;
+  }
   const result = await post(hub, "/pull", request, tokenId);
   if (Array.isArray(result)) {
     return {
@@ -135,9 +142,9 @@ export async function pull(hub, tokenId, ackId) {
       return Number.isSafeInteger(number) && number >= 0 ? number : null;
     };
     return {
-      mode: "ack",
+      mode: classic ? "classic" : "ack",
       messages: result.messages,
-      pending: count(result.pending),
+      pending: classic ? null : count(result.pending),
       dropped: count(result.dropped),
       replacedDiscarded: count(result.replacedDiscarded),
     };
