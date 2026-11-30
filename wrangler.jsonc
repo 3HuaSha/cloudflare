@@ -8,7 +8,7 @@
   "preview_urls": false,
   "triggers": { "crons": ["* * * * *"] },
   "hyperdrive": [
-    { "binding": "HYPERDRIVE", "id": "00000000000000000000000000000000" }
+    { "binding": "HYPERDRIVE", "id": "5fa246d10eda4271a7a4efef10d531b4" }
   ],
   "vars": {
     "MQTT_HTTP_ORIGIN": "https://node02.myqtthub.com",
