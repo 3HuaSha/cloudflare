@@ -1,11 +1,40 @@
 const maxResponseBytes = 2 * 1024 * 1024;
 const requestTimeoutMs = 10_000;
+const brokerFieldNames = [
+  "clientId", "userName", "password", "cleanSession", "tokenId", "subscriptions", "ack", "limit",
+];
 
 export class HubError extends Error {
-  constructor(path, status, sessionRejected) {
-    super("myqtthub_" + path.slice(1) + "_http_" + status);
+  constructor(path, status, sessionRejected, reason) {
+    const suffix = reason ? "_" + reason : "";
+    super("myqtthub_" + path.slice(1) + "_http_" + status + suffix);
     this.sessionRejected = sessionRejected;
   }
+}
+
+function brokerRejection(status, text) {
+  const fields = brokerFieldNames.filter(field =>
+    text.includes('"obj.' + field + '"') || text.includes('"/' + field + '"')
+  );
+  if (/no cookie configured|(?:missing|required).{0,35}tokenId cookie|tokenId cookie.{0,35}(?:missing|required)/i.test(text)) {
+    return { reason: "token_cookie_missing", fields };
+  }
+  if (status === 401 || /\blogin session (?:is )?(?:needed|required|not found|expired)\b|\b(?:expired|invalid|unknown) token(?:Id)?\b|\btoken(?:Id)? (?:is )?(?:expired|invalid|unknown|not found|not valid)\b/i.test(text)) {
+    return { reason: "session_invalid", fields };
+  }
+  if (fields.length || /json parse failure|error\.path\.missing|json validation/i.test(text)) {
+    return { reason: "request_validation_failed", fields };
+  }
+  if (status === 429) return { reason: "rate_limited", fields };
+  if (/\back\b|acknowledg/i.test(text)) return { reason: "ack_rejected", fields };
+  if (/\blimit\b|out of range/i.test(text)) return { reason: "limit_rejected", fields };
+  if (status === 403 || /permission|not authorized|forbidden|access denied|service denied/i.test(text)) {
+    return { reason: "permission_denied", fields };
+  }
+  if (/not supported|not implemented|unknown service/i.test(text)) {
+    return { reason: "operation_unsupported", fields };
+  }
+  return { reason: "unclassified", fields };
 }
 
 async function bodyText(response) {
@@ -42,11 +71,20 @@ async function post(hub, path, body, tokenId) {
   });
   const text = await bodyText(response);
   if (!response.ok) {
-    const tokenRejected = response.status === 401 || (
-      response.status === 400 &&
-      /(?:expired|invalid|unknown|not found|not valid).{0,40}token|token.{0,40}(?:expired|invalid|unknown|not found|not valid)/i.test(text)
-    );
-    throw new HubError(path, response.status, Boolean(tokenId && tokenRejected));
+    const { reason, fields } = brokerRejection(response.status, text);
+    const details = {
+      event: "hk_mqtt_broker_rejected",
+      endpoint: path,
+      status: response.status,
+      reason,
+    };
+    if (fields.length) details.fields = fields;
+    if (path === "/pull") details.ack_sent = Object.hasOwn(body, "ack");
+    console.warn(details);
+    const tokenRejected = tokenId && reason === "session_invalid" &&
+      (response.status === 400 || response.status === 401);
+    throw new HubError(path, response.status, Boolean(tokenRejected),
+      reason === "unclassified" ? undefined : reason);
   }
   try {
     return JSON.parse(text);
