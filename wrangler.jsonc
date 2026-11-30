@@ -1,0 +1,19 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "hk-mqtt-postgres-ingest",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": { "crons": ["* * * * *"] },
+  "hyperdrive": [
+    { "binding": "HYPERDRIVE", "id": "00000000000000000000000000000000" }
+  ],
+  "vars": {
+    "MQTT_HTTP_ORIGIN": "https://node02.myqtthub.com",
+    "MQTT_CLIENT_ID": "hk_cloudflare_reader",
+    "MQTT_TOPIC": "viva/testing"
+  },
+  "observability": { "enabled": true, "head_sampling_rate": 1 }
+}
