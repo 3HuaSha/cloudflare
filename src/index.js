@@ -1,5 +1,6 @@
 import { Client } from "pg";
 import { HubError, openSession, pull } from "./hub.js";
+import { handleDashboardRequest } from "./dashboard.js";
 
 const maxBatchesPerRun = 4;
 const maxEncodedPayloadLength = 32_768;
@@ -244,6 +245,9 @@ export async function ingest(db, hub, progress = {}) {
 }
 
 export default {
+  fetch(request, env) {
+    return handleDashboardRequest(request, env);
+  },
   async scheduled(_event, env) {
     let db;
     const progress = { stage: "configuration" };
