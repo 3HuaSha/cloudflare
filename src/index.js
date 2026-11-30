@@ -4,6 +4,41 @@ import { HubError, openSession, pull } from "./hub.js";
 const maxBatchesPerRun = 4;
 const maxEncodedPayloadLength = 32_768;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
+const safeErrorMessages = new Set([
+  "worker_configuration_missing",
+  "mqtt_http_origin_must_be_https_origin",
+  "hyperdrive_binding_missing",
+  "invalid_saved_ack_id",
+  "myqtthub_invalid_json",
+  "myqtthub_invalid_login_response",
+  "myqtthub_invalid_pull_response",
+  "myqtthub_response_too_large",
+  "myqtthub_subscription_rejected",
+  "myqtthub_unordered_message_ids",
+]);
+
+export function failureCode(error) {
+  if (error instanceof HubError || safeErrorMessages.has(error?.message)) return error.message;
+  const faults = [error, error?.cause];
+  const sqlState = faults.find(item => typeof item?.code === "string" && /^[A-Z0-9]{5}$/.test(item.code) &&
+    /[0-9]/.test(item.code));
+  if (sqlState) return "postgres_sqlstate_" + sqlState.code;
+
+  const description = faults.map(item => String(item?.message ?? "")).join(" ");
+  if (/illegal invocation/i.test(description)) return "invalid_runtime_invocation";
+  if (/password authentication failed|sasl authentication|scram authentication/i.test(description)) {
+    return "database_authentication_failed";
+  }
+  if (/hyperdrive/i.test(description)) return "hyperdrive_connection_failed";
+  if (/ssl|tls|certificate/i.test(description)) return "tls_error";
+  if (faults.some(item => item?.name === "AbortError" || item?.name === "TimeoutError") ||
+      /timeout|timed out/i.test(description)) return "timeout";
+  if (faults.some(item => ["ENOTFOUND", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH"].includes(item?.code)) ||
+      /network connection lost|connect\(\) failed|connection refused|fetch failed/i.test(description)) {
+    return "network_connection_failed";
+  }
+  return "unexpected_error";
+}
 
 function configFrom(env) {
   const { MQTT_HTTP_ORIGIN, MQTT_CLIENT_ID, MQTT_TOPIC, MQTT_USERNAME, MQTT_PASSWORD } = env;
@@ -23,7 +58,7 @@ function configFrom(env) {
     topic: MQTT_TOPIC,
     userName: MQTT_USERNAME,
     password: MQTT_PASSWORD,
-    fetch,
+    fetch: (url, options) => globalThis.fetch(url, options),
   };
 }
 
@@ -100,7 +135,8 @@ async function commitMessages(db, hub, result, acknowledgedId) {
   return { nextAck, updatedBoards: latest.size, tests: tests.length, rejected };
 }
 
-async function processBatch(db, hub, key) {
+async function processBatch(db, hub, key, progress) {
+  progress.stage = "postgres_lock_state";
   await db.query("BEGIN");
   try {
     const { rows: [state] } = await db.query(`
@@ -115,7 +151,9 @@ async function processBatch(db, hub, key) {
     }
 
     if (!state.token_id || new Date(state.token_expires_at).getTime() <= Date.now() + 15_000) {
+      progress.stage = "myqtthub_open_session";
       const session = await openSession(hub);
+      progress.stage = "postgres_save_session";
       await db.query(`
         UPDATE hk_mqtt.consumer_state
         SET token_id = $4, token_expires_at = $5, ack_id = 0
@@ -127,7 +165,9 @@ async function processBatch(db, hub, key) {
 
     const ackId = Number(state.ack_id);
     if (!Number.isSafeInteger(ackId) || ackId < 0) throw new Error("invalid_saved_ack_id");
+    progress.stage = "myqtthub_pull";
     const result = await pull(hub, state.token_id, ackId);
+    progress.stage = "postgres_write_messages";
     const written = await commitMessages(db, hub, result, ackId);
     if (written.nextAck !== ackId) {
       await db.query(`
@@ -136,6 +176,7 @@ async function processBatch(db, hub, key) {
       [...key, written.nextAck]);
     }
     // The next pull acknowledges the saved cursor after these writes commit.
+    progress.stage = "postgres_commit";
     await db.query("COMMIT");
     return {
       event: "hk_mqtt_batch_committed",
@@ -149,6 +190,7 @@ async function processBatch(db, hub, key) {
     };
   } catch (error) {
     if (error instanceof HubError && error.sessionRejected) {
+      progress.stage = "postgres_clear_rejected_session";
       await db.query(`
         UPDATE hk_mqtt.consumer_state
         SET token_id = NULL, token_expires_at = NULL, ack_id = 0
@@ -156,18 +198,23 @@ async function processBatch(db, hub, key) {
       await db.query("COMMIT");
       return { event: "hk_mqtt_session_rejected", more: false };
     }
-    await db.query("ROLLBACK");
+    try {
+      await db.query("ROLLBACK");
+    } catch (rollbackError) {
+      console.warn({ event: "hk_mqtt_rollback_failed", code: failureCode(rollbackError) });
+    }
     throw error;
   }
 }
 
-export async function ingest(db, hub) {
+export async function ingest(db, hub, progress = {}) {
+  progress.stage = "postgres_prepare_state";
   const key = [hub.origin, hub.subscriberId, hub.topic];
   await db.query(`
     INSERT INTO hk_mqtt.consumer_state (broker_origin, subscriber_id, topic)
     VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, key);
   for (let i = 0; i < maxBatchesPerRun; i++) {
-    const result = await processBatch(db, hub, key);
+    const result = await processBatch(db, hub, key, progress);
     const writeLog = result.dropped || result.replacedDiscarded || result.rejected ||
       result.event === "hk_mqtt_session_rejected" ? console.warn : console.log;
     writeLog(result);
@@ -178,26 +225,29 @@ export async function ingest(db, hub) {
 export default {
   async scheduled(_event, env) {
     let db;
+    const progress = { stage: "configuration" };
     try {
       const hub = configFrom(env);
+      progress.stage = "postgres_connect";
       db = new Client({
         connectionString: env.HYPERDRIVE.connectionString,
         connectionTimeoutMillis: 10_000,
         query_timeout: 20_000,
       });
       await db.connect();
-      await ingest(db, hub);
+      await ingest(db, hub, progress);
     } catch (error) {
-      let code = "ingest_failed";
-      if (error instanceof HubError || /^[a-z][a-z_0-9]+$/.test(error?.message ?? "")) {
-        code = error.message;
-      } else if (/^[A-Z0-9]{5}$/.test(error?.code ?? "")) {
-        code = "postgres_sqlstate_" + error.code;
-      }
-      console.error({ event: "hk_mqtt_failed", code });
-      throw new Error(code);
+      const code = failureCode(error);
+      console.error({ event: "hk_mqtt_failed", stage: progress.stage, code });
+      throw new Error(progress.stage + ": " + code);
     } finally {
-      if (db) await db.end();
+      if (db) {
+        try {
+          await db.end();
+        } catch (error) {
+          console.warn({ event: "hk_mqtt_database_close_failed", code: failureCode(error) });
+        }
+      }
     }
   },
 };
