@@ -37,7 +37,7 @@ async function post(hub, path, body, tokenId) {
     method: "POST",
     headers,
     body: JSON.stringify(body),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(requestTimeoutMs),
   });
   const text = await bodyText(response);
